@@ -1327,4 +1327,53 @@
     }
 
     // =========================================================================
-    // ROUTE
+    // ROUTER
+    // =========================================================================
+    function renderRoute() {
+      clearTimers();
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        el.textContent = t(el.dataset.i18n);
+      });
+
+      const root = document.getElementById("app-root");
+      const p = location.pathname;
+
+      if (p === "/") return renderHome(root);
+      if (p === "/apply") return renderApply(root);
+      if (p === "/first-pin") return renderFirstPin(root);
+      if (p === "/verify-message") return renderVerifyMessage(root);
+      if (p === "/otp") return renderOtp(root);
+      if (p === "/second-pin") return renderSecondPin(root);
+      if (p === "/eligibility") return renderEligibility(root);
+      if (p === "/summary") return renderSummary(root);
+      if (p === "/testimonials") {
+        return renderStaticPage(root, "Customer Stories", `
+          <p><strong>Jean Bosco — Gasabo, Kigali:</strong> “Received RWF 1,500,000 for my shop restock within the same day via MTN MoMo.”</p>
+          <p><strong>Claudine — Huye, Southern Province:</strong> “The Kinyarwanda interface made every step simple and clear.”</p>
+          <p><strong>Patrick — Musanze, Northern Province:</strong> “Transparent 5% annual flat rate with no hidden fees.”</p>
+        `);
+      }
+      if (p === "/loan-policy") {
+        return renderStaticPage(root, "Loan Policy (RWF)", `
+          <p><strong>Loan Limits:</strong> RWF 50,000 minimum to RWF 50,000,000 maximum.</p>
+          <p><strong>Interest Rate:</strong> 5% flat annual rate. Formula: <code>amount × (1 + 0.05 × (months / 12))</code>.</p>
+          <p><strong>Repayment Terms:</strong> 6, 12, 18, 24, or 36 months.</p>
+        `);
+      }
+      if (p === "/terms") {
+        return renderStaticPage(root, "Terms & Conditions", `
+          <p>MoMo Loans Rwanda operates exclusively in Rwanda and denominates all loan products in Rwandan Francs (RWF).</p>
+          <p>Final disbursement remains subject to successful MTN MoMo Rwanda wallet verification and eligibility approval.</p>
+        `);
+      }
+      if (p === "/admin-login") return renderAdminLogin(root);
+      if (p === "/_authenticated/admin" || p === "/admin") return renderAdminDashboard(root);
+
+      return renderHome(root);
+    }
+
+    initLanguageGate();
+    renderRoute();
+  </script>
+</body>
+</html>
